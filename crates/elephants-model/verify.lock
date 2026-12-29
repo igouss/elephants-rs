@@ -1,0 +1,264 @@
+# The rules Verify holds these models to. A rule taken out or made to say less fails it.
+# Change one on purpose: run the test once with UPDATE_VERIFY_LOCK=1, and commit this file.
+# Each rule is kept as it is written.
+version 1
+
+model Elephants
+rule Elephants.ForksNeverWidenVisibility model-invariant
+  |world|
+  {
+      let sessions: Vec<(String, SessionState)> =
+      world.instances(ViewSession).map(|(id, state)|
+      (String::from(id.id()), state.clone())).collect();
+      sessions.iter().all(|(_, child)|
+      {
+          let Some(parent_id) = child.parent_session_id() else { return true; };
+          let Some((_, parent)) =
+          sessions.iter().find(|(id, _)| id == parent_id) else
+          { return false; }; match
+          (parent.mount_plan(), child.mount_plan(), parent.promotion_gate(),
+          child.promotion_gate(),)
+          {
+              (Some(pp), Some(cp), Some(pg), Some(cg)) =>
+              { is_attenuation(pp, cp) && is_gate_attenuation(pg, cg) } _ =>
+              true,
+          }
+      })
+  }
+end
+rule Elephants.NoFoldBackViolatesWriteBoundary model-invariant
+  |world|
+  {
+      world.events(ViewSession).all(|(session_id, event)|
+      {
+          if !matches!(event, ViewSessionEvent::SessionFoldedBack { .. })
+          { return true; }
+          world.instances(ViewSession).any(|(id, state)|
+          { id.id() == session_id.id() && state.mount_plan().is_some() })
+      })
+  }
+end
+rule Elephants.NoFoldBackWithStaleOrFailedVerification model-invariant
+  |world|
+  {
+      world.instances(ViewSession).all(|(session_id, state)|
+      {
+          let SessionState::FoldedBack(folded) = state else { return true; };
+          match &folded.promotion_gate
+          {
+              PromotionGate::None => true, PromotionGate::RequiresVerification
+              { verifier_profile_id } =>
+              {
+                  let Some(run_id) = folded.verification_id.as_deref() else
+                  { return false; };
+                  world.instances(VerificationRun).any(|(id, vstate)|
+                  {
+                      id.id() == run_id &&
+                      matches!(vstate, VerificationState::Completed(c) if c.passed
+                      && c.target_session_id == session_id.id() &&
+                      &c.verifier_profile_id == verifier_profile_id &&
+                      c.delta_digest == folded.delta_digest)
+                  })
+              }
+          }
+      })
+  }
+end
+rule Elephants.SessionCanVerifyAndFoldBack sometimes
+  |world|
+  {
+      world.instances(ViewSession).any(|(_, state)|
+      {
+          matches!(state, SessionState::FoldedBack(f) if
+          f.verification_id.is_some())
+      })
+  }
+end
+rule Elephants.VerificationTargetsExistingSession relation
+  |(session, run)| match run.state.target_session_id()
+  {
+      Some(target) if target == session.id() =>
+      { !matches!(session.state, SessionState::Uncreated) } _ => true,
+  }
+end
+rule FoldBackSessionCmd.FoldBackRequiresFreshPassingVerification decision-transition
+  |step|
+  {
+      let (session_before, runs_before) = step.before(); let Some(live) =
+      session_before.state().as_live() else { return false; }; match
+      &live.promotion_gate
+      {
+          PromotionGate::None => true, PromotionGate::RequiresVerification
+          { verifier_profile_id, } =>
+          runs_before.first().is_some_and(|run| match run.state()
+          {
+              VerificationState::Completed(c) =>
+              {
+                  c.passed && c.target_session_id == session_before.id() &&
+                  &c.verifier_profile_id == verifier_profile_id &&
+                  c.delta_digest == live.delta_digest
+              } _ => false,
+          }),
+      }
+  }
+end
+rule ForkViewSession.ChildNeverWidensParentVisibility decision-transition
+  |step|
+  {
+      let (parent, child) = step.after(); match
+      (parent.state().as_live(), child.state().mount_plan(),
+      child.state().promotion_gate(),)
+      {
+          (Some(p), Some(c_plan), Some(c_gate)) =>
+          {
+              is_attenuation(&p.mount_plan, c_plan) &&
+              is_gate_attenuation(&p.promotion_gate, c_gate)
+          } _ => false,
+      }
+  }
+end
+rule LaunchViewSessionCmd.OpenedSessionDerivedFromActiveProfile decision-transition
+  |step|
+  {
+      let (profile_before, _) = step.before(); let (_, session_after) =
+      step.after(); matches!(profile_before.state(), ProfileState::Active(_)) &&
+      matches!(session_after.state(), SessionState::Active(_))
+  }
+end
+rule ScheduleVerificationCmd.ScheduledVerificationPinsSessionDigest decision-transition
+  |step|
+  {
+      let (session_before, _, _) = step.before(); let (_, _, run_after) =
+      step.after(); match (session_before.state().as_live(), run_after.state())
+      {
+          (Some(live), VerificationState::Running(r)) =>
+          {
+              r.target_session_id == session_before.id() && r.delta_digest ==
+              live.delta_digest
+          } _ => false,
+      }
+  }
+end
+rule VerificationRun.CompletedVerificationNeverRecompletes transition
+  |step|
+  {
+      !matches!(step.before(), VerificationState::Completed(_)) ||
+      !step.events().iter().any(|ev|
+      matches!(ev, VerificationEvent::VerificationCompleted { .. }))
+  }
+end
+rule VerificationRun.InvalidatedVerificationStaysInvalidated transition
+  |step|
+  {
+      !matches!(step.before(), VerificationState::Invalidated) ||
+      matches!(step.after(), VerificationState::Invalidated)
+  }
+end
+rule VerificationRun.OnlyVerifierCompletesRun transition
+  |step|
+  {
+      step.events().iter().all(|ev| match ev
+      {
+          VerificationEvent::VerificationCompleted { by, .. } =>
+          { matches!(by, CurrentPrincipal::Verifier(_)) } _ => true,
+      })
+  }
+end
+rule VerificationRun.VerifierMountsCandidateReadOnly invariant
+  |state| match state.verification_mount_plan()
+  {
+      Some(plan) =>
+      {
+          plan.upperdir.is_none() && plan.lower_layers.len() >= 2 &&
+          plan.rules.iter().all(|r| r.access != AccessLevel::ReadWrite) &&
+          plan.overlays.iter().all(|o| o.access != AccessLevel::ReadWrite)
+      } None => true,
+  }
+end
+rule ViewProfile.CanonicalPatternsOnly invariant
+  |state| match state
+  {
+      ProfileState::Active(p) =>
+      core::validate_profile(&p.to_core_spec()).is_ok(), ProfileState::Undefined
+      | ProfileState::Retired => true,
+  }
+end
+rule ViewProfile.HiddenPathsSealVcs invariant
+  |state| match state
+  {
+      ProfileState::Active(p) =>
+      {
+          let core_rules: Vec<core::PathRule> =
+          p.rules.iter().cloned().map(Into::into).collect();
+          !core::has_hidden_rules(&core_rules) || p.seal_vcs
+      } ProfileState::Undefined | ProfileState::Retired => true,
+  }
+end
+rule ViewProfile.OnlyOwnerChangesProfile transition
+  |step|
+  {
+      step.events().iter().all(|event| match event
+      {
+          ViewProfileEvent::ViewProfileDefined { by, .. } |
+          ViewProfileEvent::ViewProfileUpdated { by, .. } |
+          ViewProfileEvent::ViewProfileRetired { by } =>
+          { matches!(by, CurrentPrincipal::Owner(_)) }
+      })
+  }
+end
+rule ViewProfile.RetiredProfileStaysRetired transition
+  |step|
+  {
+      !matches!(step.before(), ProfileState::Retired) ||
+      matches!(step.after(), ProfileState::Retired)
+  }
+end
+rule ViewSession.DeltaRespectsWriteBoundary invariant
+  |state| match state
+  {
+      SessionState::Active(live) | SessionState::Frozen(live) =>
+      { delta_within_write_boundary(&live.mount_plan, &live.delta_entries) }
+      SessionState::Uncreated | SessionState::FoldedBack(_) |
+      SessionState::Discarded => true,
+  }
+end
+rule ViewSession.DiscardedSessionStaysDiscarded transition
+  |step|
+  {
+      !matches!(step.before(), SessionState::Discarded) ||
+      matches!(step.after(), SessionState::Discarded)
+  }
+end
+rule ViewSession.FoldedSessionNeverMutates transition
+  |step|
+  {
+      !matches!(step.before(), SessionState::FoldedBack(_)) || step.before() ==
+      step.after()
+  }
+end
+rule ViewSession.OnlyOwnerApprovesFoldBack transition
+  |step|
+  {
+      step.events().iter().all(|ev| match ev
+      {
+          ViewSessionEvent::SessionFoldedBack { by, .. } =>
+          { matches!(by, CurrentPrincipal::Owner(_)) } _ => true,
+      })
+  }
+end
+rule ViewSession.SealedVcsNeverExposed invariant
+  |state| match state.mount_plan()
+  {
+      Some(plan) =>
+      {
+          let core_plan: core::MountPlan = plan.clone().into(); if
+          core::has_hidden_rules(&core_plan.rules)
+          {
+              core::effective_access(&core_plan, ".git/HEAD") ==
+              Ok(core::AccessLevel::Hidden) &&
+              core::effective_access(&core_plan, ".jj/repo/store") ==
+              Ok(core::AccessLevel::Hidden)
+          } else { true }
+      } None => true,
+  }
+end

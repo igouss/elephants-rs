@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/elephants-core",
+    "crates/elephants-model",
+    "crates/elephants-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+proptest = "1"
+alchemy-domain-test = { git = "https://github.com/igouss/alchemy-domain-test-rs.git", features = ["derive", "serde"] }
+elephants-core = { path = "crates/elephants-core" }

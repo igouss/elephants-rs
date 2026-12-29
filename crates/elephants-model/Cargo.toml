@@ -1,0 +1,13 @@
+[package]
+name = "elephants-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alchemy-domain-test.workspace = true
+elephants-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
